@@ -88,6 +88,16 @@
                         </div>
                 </div>
                 <div class="text-right text-xl font-bold mb-4">合計: <span id="totalPaymentAmount">¥0</span></div>
+                <!-- ★★★【追加】複数レシートのまとめ登録 ★★★ -->
+                <button type="button" id="queueReceiptBtn" class="w-full bg-blue-50 text-blue-700 border border-blue-300 py-2 px-4 rounded mb-4 hover:bg-blue-100">＋ このレシートを一時保存して、次のレシートを入力</button>
+                <div id="pendingReceiptsSection" class="hidden bg-yellow-50 border border-yellow-300 rounded-lg p-3 mb-4">
+                    <div class="flex justify-between items-center mb-2">
+                        <h3 class="font-medium">登録待ちのレシート（<span id="pendingReceiptCount">0</span>枚）</h3>
+                        <span class="text-sm">合計 <span id="pendingReceiptTotal" class="font-bold">¥0</span></span>
+                    </div>
+                    <p class="text-xs text-gray-600 mb-2">まだ登録されていません。最後に「まとめて登録」を押すと一括で登録されます（入力欄に書きかけのレシートがあれば、それも一緒に登録されます）。</p>
+                    <ul id="pendingReceiptList" class="space-y-1 text-sm"></ul>
+                </div>
             </div>
             
             <div class="flex justify-between pt-4">
@@ -359,6 +369,8 @@
             // ★★★【変更】取引登録画面への遷移ロジック ★★★
             document.getElementById('toDepositBtn').addEventListener('click', () => {
                 currentTransactionType = 'deposit';
+                pendingReceipts = [];
+                renderPendingReceipts();
                 document.getElementById('transactionFormTitle').textContent = '入金登録';
                 document.getElementById('transactionDate').valueAsDate = new Date();
                 document.getElementById('depositAmount').value = '';
@@ -374,14 +386,114 @@
                 document.getElementById('transactionFormTitle').textContent = '支払い登録';
                 document.getElementById('transactionDate').valueAsDate = new Date();
                 document.getElementById('paymentHandlerName').value = '';
-                populateDescriptionDropdown('paymentDescriptionSelect', 'payment', "", 'paymentDescriptionOther');
-                document.getElementById('paymentDetailsContainer').innerHTML = '';
-                addPaymentDetailRow();
+                pendingReceipts = [];
+                resetPaymentReceiptForm();
+                renderPendingReceipts();
                 document.getElementById('depositFormContainer').classList.add('hidden');
                 document.getElementById('paymentFormContainer').classList.remove('hidden');
                 showScreen('transactionFormScreen');
             });
-            document.getElementById('backToHomeBtn').addEventListener('click', () => showScreen('homeScreen'));
+            document.getElementById('backToHomeBtn').addEventListener('click', () => {
+                if (currentTransactionType === 'payment' && pendingReceipts.length > 0) {
+                    if (!confirm(`登録待ちのレシートが${pendingReceipts.length}枚あります。登録せずに戻ると消えてしまいます。戻りますか？`)) return;
+                    pendingReceipts = [];
+                }
+                showScreen('homeScreen');
+            });
+
+            // ★★★【追加】複数レシートのまとめ登録 ★★★
+            let pendingReceipts = []; // 一時保存中のレシート（まだFirebaseには保存していない）
+
+            // 1枚分の入力欄を空にする（日付と担当者名は次のレシートでも使えるよう残す）
+            function resetPaymentReceiptForm() {
+                populateDescriptionDropdown('paymentDescriptionSelect', 'payment', "", 'paymentDescriptionOther');
+                document.getElementById('paymentDetailsContainer').innerHTML = '';
+                addPaymentDetailRow();
+                updatePaymentTotal();
+            }
+
+            // 入力欄が手つかずかどうか
+            function isPaymentFormBlank() {
+                const selectedDesc = document.getElementById('paymentDescriptionSelect').value;
+                const hasDetail = Array.from(document.querySelectorAll('.payment-detail-row')).some(row =>
+                    row.querySelector('.detail-subtotal').value.trim() !== '' || row.querySelector('.detail-content').value.trim() !== '');
+                return !selectedDesc && !hasDetail;
+            }
+
+            // 入力欄の内容を1枚のレシートとして読み取る。問題があれば { error } を返す
+            function readPaymentReceiptForm() {
+                const dateStr = document.getElementById('transactionDate').value;
+                if (!dateStr) return { error: '日付を入力してください。' };
+                const selectedDesc = document.getElementById('paymentDescriptionSelect').value;
+                const mainDesc = selectedDesc === OTHER_DESCRIPTION ? document.getElementById('paymentDescriptionOther').value.trim() : selectedDesc;
+                const handlerName = document.getElementById('paymentHandlerName').value.trim();
+                if (!mainDesc) return { error: '買った場所（摘要）を入力・選択してください。' };
+                const detailRows = document.querySelectorAll('.payment-detail-row');
+                if (detailRows.length === 0) return { error: '明細を1つ以上追加してください。' };
+                const details = [];
+                for (const row of detailRows) {
+                    const subtotal = parseFloat(row.querySelector('.detail-subtotal').value || 0);
+                    if (!(subtotal > 0)) return { error: 'すべての明細に正しい小計（正の数）を入力してください。' };
+                    details.push({ subtotal, taxCategory: row.querySelector('.detail-tax-select').value, content: row.querySelector('.detail-content').value.trim() });
+                }
+                const total = details.reduce((s, d) => s + d.subtotal, 0);
+                return { receipt: { dateStr, selectedDesc, mainDesc, handlerName, details, total } };
+            }
+
+            // レシート1枚 → 登録する取引データ（明細ごとに1件）
+            function receiptToTransactions(r) {
+                const accountTitleValue = descriptionToAccountTitleMap[r.selectedDesc] || '';
+                return r.details.map(d => ({
+                    date: r.dateStr, type: 'payment', amount: d.subtotal,
+                    description: d.content ? `${r.mainDesc} - ${d.content}` : r.mainDesc,
+                    accountTitle: accountTitleValue, taxCategory: d.taxCategory, invoiceYn: false,
+                    createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+                    ...(r.handlerName && { handlerName: r.handlerName })
+                }));
+            }
+
+            function renderPendingReceipts() {
+                const section = document.getElementById('pendingReceiptsSection');
+                const list = document.getElementById('pendingReceiptList');
+                const btn = document.getElementById('addTransactionBtn');
+                list.innerHTML = '';
+                section.classList.toggle('hidden', pendingReceipts.length === 0);
+                document.getElementById('pendingReceiptCount').textContent = pendingReceipts.length;
+                document.getElementById('pendingReceiptTotal').textContent = `¥${pendingReceipts.reduce((s, r) => s + r.total, 0).toLocaleString()}`;
+                pendingReceipts.forEach((r, i) => {
+                    const li = document.createElement('li');
+                    li.className = 'flex justify-between items-center bg-white border rounded px-2 py-1';
+                    const label = document.createElement('span');
+                    const [, m, d] = r.dateStr.split('-');
+                    label.textContent = `${i + 1}. ${Number(m)}/${Number(d)}　${r.mainDesc}　¥${r.total.toLocaleString()}（明細${r.details.length}件）`;
+                    const del = document.createElement('button');
+                    del.type = 'button';
+                    del.className = 'text-red-500 font-bold px-2';
+                    del.textContent = '×';
+                    del.title = 'このレシートを取り消す';
+                    del.addEventListener('click', () => {
+                        if (!confirm(`「${r.mainDesc}　¥${r.total.toLocaleString()}」を登録待ちから外しますか？`)) return;
+                        pendingReceipts.splice(i, 1);
+                        renderPendingReceipts();
+                    });
+                    li.append(label, del);
+                    list.appendChild(li);
+                });
+                if (currentTransactionType === 'payment' && pendingReceipts.length > 0) {
+                    btn.textContent = `まとめて登録（登録待ち${pendingReceipts.length}枚）`;
+                } else {
+                    btn.textContent = '登録';
+                }
+            }
+
+            document.getElementById('queueReceiptBtn').addEventListener('click', () => {
+                const { receipt, error } = readPaymentReceiptForm();
+                if (error) return alert(error);
+                pendingReceipts.push(receipt);
+                resetPaymentReceiptForm();
+                renderPendingReceipts();
+                document.getElementById('paymentDescriptionSelect').focus();
+            });
             document.getElementById('backFromListBtn').addEventListener('click', () => showScreen('homeScreen'));
             document.getElementById('backFromAdminBtn').addEventListener('click', () => showScreen('homeScreen'));
 
@@ -486,55 +598,42 @@
                         alert('取引登録エラー');
                     }
                 } else if (currentTransactionType === 'payment') {
-                    // 支払い処理 (バッチ書き込み)
-                    let selectedDesc = document.getElementById('paymentDescriptionSelect').value;
-                    let mainDesc = selectedDesc === OTHER_DESCRIPTION ? document.getElementById('paymentDescriptionOther').value.trim() : selectedDesc;
-                    const handlerName = document.getElementById('paymentHandlerName').value.trim();
-
-                    if (!mainDesc) return alert('買った場所（摘要）を入力・選択してください。');
-
-                    const detailRows = document.querySelectorAll('.payment-detail-row');
-                    if (detailRows.length === 0) return alert('明細を1つ以上追加してください。');
+                    // ★★★【変更】支払い処理：一時保存したレシート＋入力中のレシートをまとめてバッチ登録 ★★★
+                    const receiptsToSave = [...pendingReceipts];
+                    if (!(pendingReceipts.length > 0 && isPaymentFormBlank())) {
+                        const { receipt, error } = readPaymentReceiptForm();
+                        if (error) return alert(pendingReceipts.length > 0 ? `入力中のレシート: ${error}\n（入力中のレシートを登録しない場合は、摘要と明細を空にしてください）` : error);
+                        receiptsToSave.push(receipt);
+                    }
+                    const transactionsToCreate = receiptsToSave.flatMap(receiptToTransactions);
+                    if (transactionsToCreate.length === 0) return alert('登録する明細がありません。');
+                    if (receiptsToSave.length > 1) {
+                        const sum = receiptsToSave.reduce((s, r) => s + r.total, 0);
+                        if (!confirm(`レシート${receiptsToSave.length}枚（明細${transactionsToCreate.length}件・合計¥${sum.toLocaleString()}）をまとめて登録します。よろしいですか？`)) return;
+                    }
 
                     const batch = dbInstance.batch();
-                    const transactionsToCreate = [];
-                    let hasError = false;
-
-                    detailRows.forEach(row => {
-                        const subtotal = parseFloat(row.querySelector('.detail-subtotal').value || 0);
-                        if (subtotal <= 0) {
-                            hasError = true;
-                        }
-                        const taxCategory = row.querySelector('.detail-tax-select').value;
-                        const content = row.querySelector('.detail-content').value.trim();
-                        
-                        const finalDesc = content ? `${mainDesc} - ${content}` : mainDesc;
-                        const accountTitleValue = descriptionToAccountTitleMap[selectedDesc] || '';
-
-                        transactionsToCreate.push({
-                            date: dateStr, type: 'payment', amount: subtotal, description: finalDesc,
-                            accountTitle: accountTitleValue, taxCategory, invoiceYn: false,
-                            createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-                            ...(handlerName && { handlerName })
-                        });
-                    });
-
-                    if (hasError) return alert('すべての明細に正しい小計（正の数）を入力してください。');
-                    if (transactionsToCreate.length === 0) return alert('登録する明細がありません。');
-
                     transactionsToCreate.forEach(data => {
                         const docRef = dbInstance.collection('users').doc(currentUser.uid).collection('transactions').doc();
                         batch.set(docRef, data);
                     });
 
+                    const registerBtn = document.getElementById('addTransactionBtn');
+                    registerBtn.disabled = true;
                     try {
                         await batch.commit();
-                        alert(`${transactionsToCreate.length}件の支払い明細を登録しました。`);
+                        alert(receiptsToSave.length > 1
+                            ? `レシート${receiptsToSave.length}枚（明細${transactionsToCreate.length}件）を登録しました。`
+                            : `${transactionsToCreate.length}件の支払い明細を登録しました。`);
+                        pendingReceipts = [];
+                        renderPendingReceipts();
                         await loadAllTransactions();
                         showScreen('homeScreen');
                     } catch(error) {
                         console.error("Error adding payment transactions: ", error);
-                        alert('支払い登録エラー');
+                        alert('支払い登録エラー（登録待ちのレシートは残っています。もう一度お試しください）');
+                    } finally {
+                        registerBtn.disabled = false;
                     }
                 }
             });
